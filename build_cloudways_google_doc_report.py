@@ -408,6 +408,7 @@ def render_top_table(title: str, items: List[List], col1: str = "Item", col2: st
 def build_report_html(traffic: dict, health_by_app: Dict[str, dict], output_path: str) -> None:
     top5 = traffic.get("top5", [])
     all_sorted = traffic.get("all_applications_sorted", [])
+    runtime = traffic.get("server_runtime", {}) if isinstance(traffic.get("server_runtime"), dict) else {}
 
     out = []
     out.append("<html><head><meta charset='utf-8'><style>")
@@ -420,6 +421,15 @@ def build_report_html(traffic: dict, health_by_app: Dict[str, dict], output_path
 
     out.append("<h1>Cloudways Traffic + Health Consolidated Report</h1>")
     out.append(f"<p><b>Generated:</b> {html.escape(traffic.get('generated_at', datetime.now().astimezone().isoformat()))}</p>")
+    if runtime:
+        out.append(
+            "<p><b>Server Runtime:</b> "
+            f"IP={html.escape(str(runtime.get('server_ip', 'N/A')))}, "
+            f"Label={html.escape(str(runtime.get('server_label', runtime.get('hostname', 'N/A'))))}, "
+            f"PHP={html.escape(str((runtime.get('php_version', {}) or {}).get('detected', 'UNKNOWN')))}, "
+            f"MariaDB={html.escape(str((runtime.get('mariadb_version', {}) or {}).get('detected', 'UNKNOWN')))}"
+            "</p>"
+        )
 
     # Executive overview table
     out.append("<h2>Executive Overview (Top 5 by traffic)</h2>")
@@ -480,20 +490,49 @@ def build_report_html(traffic: dict, health_by_app: Dict[str, dict], output_path
         )
         out.append(render_top_table("Status Breakdown", app.get("status_breakdown", []), "Status", "Count"))
 
-        daily = app.get("daily_requests", [])
+        daily = app.get("daily_request_stats", []) or app.get("daily_requests", [])
         if daily:
             out.append("<table><tr><th colspan='4'>Daily Requests Reference</th></tr>")
             out.append("<tr><th>Day</th><th>Log File</th><th>Requests</th><th>Avg Req/Min</th></tr>")
             for d in daily:
                 out.append(
                     "<tr>"
-                    f"<td>{html.escape(str(d.get('day_index', '')))}</td>"
-                    f"<td>{html.escape(str(d.get('log_file', '')))}</td>"
+                    f"<td>{html.escape(str(d.get('day_number', d.get('day_index', ''))))}</td>"
+                    f"<td>{html.escape(str(d.get('file_name', d.get('log_file', ''))))}</td>"
                     f"<td>{html.escape(str(d.get('requests', '')))}</td>"
                     f"<td>{html.escape(str(d.get('avg_requests_per_minute', '')))}</td>"
                     "</tr>"
                 )
             out.append("</table>")
+
+        hourly = app.get("hourly_request_stats", [])
+        if hourly:
+            out.append("<table><tr><th colspan='4'>Hourly Requests (UTC)</th></tr>")
+            out.append("<tr><th>Hour</th><th>Requests</th><th>Avg Req/Min</th><th>Unique IPs</th></tr>")
+            for hrow in hourly:
+                out.append(
+                    "<tr>"
+                    f"<td>{html.escape(str(hrow.get('hour_utc', '')))}</td>"
+                    f"<td>{html.escape(str(hrow.get('requests', '')))}</td>"
+                    f"<td>{html.escape(str(hrow.get('avg_requests_per_minute', '')))}</td>"
+                    f"<td>{html.escape(str(hrow.get('unique_ips', '')))}</td>"
+                    "</tr>"
+                )
+            out.append("</table>")
+
+        redis = app.get("redis_info", {}) or {}
+        out.append(
+            render_kv_table(
+                "Redis / OCP Check",
+                [
+                    ("Command", str(redis.get("command", "N/A"))),
+                    ("Owner", str(redis.get("owner", "N/A"))),
+                    ("OCP in use", str(redis.get("ocp_in_use", False))),
+                    ("Redis connected", str(redis.get("redis_connected", False))),
+                    ("Summary", str(redis.get("summary_line", "N/A"))),
+                ],
+            )
+        )
 
         out.append(
             render_kv_table(
@@ -599,10 +638,23 @@ def build_reference_csv(top5: List[dict], health_by_app: Dict[str, dict], output
                 w.writerow([name, "top_non_browser_user_agents", str(k), str(v)])
             for k, v in app.get("status_breakdown", []) or []:
                 w.writerow([name, "status_breakdown", str(k), str(v)])
-            for d in app.get("daily_requests", []) or []:
-                w.writerow([name, "daily_requests", f"day_{d.get('day_index', '')}_file", d.get("log_file", "")])
-                w.writerow([name, "daily_requests", f"day_{d.get('day_index', '')}_requests", d.get("requests", "")])
-                w.writerow([name, "daily_requests", f"day_{d.get('day_index', '')}_avg_req_min", d.get("avg_requests_per_minute", "")])
+            daily_rows = app.get("daily_request_stats", []) or app.get("daily_requests", [])
+            for d in daily_rows:
+                day = d.get("day_number", d.get("day_index", ""))
+                w.writerow([name, "daily_requests", f"day_{day}_file", d.get("file_name", d.get("log_file", ""))])
+                w.writerow([name, "daily_requests", f"day_{day}_requests", d.get("requests", "")])
+                w.writerow([name, "daily_requests", f"day_{day}_avg_req_min", d.get("avg_requests_per_minute", "")])
+            for hrow in app.get("hourly_request_stats", []) or []:
+                hour = hrow.get("hour_utc", "")
+                w.writerow([name, "hourly_requests", f"{hour}_requests", hrow.get("requests", "")])
+                w.writerow([name, "hourly_requests", f"{hour}_avg_req_min", hrow.get("avg_requests_per_minute", "")])
+                w.writerow([name, "hourly_requests", f"{hour}_unique_ips", hrow.get("unique_ips", "")])
+
+            redis = app.get("redis_info", {}) or {}
+            w.writerow([name, "redis_info", "owner", redis.get("owner", "")])
+            w.writerow([name, "redis_info", "ocp_in_use", redis.get("ocp_in_use", False)])
+            w.writerow([name, "redis_info", "redis_connected", redis.get("redis_connected", False)])
+            w.writerow([name, "redis_info", "summary_line", redis.get("summary_line", "")])
 
             h = health_by_app.get(name, {})
             for metric in [
