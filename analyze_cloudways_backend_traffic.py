@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import gzip
 import ipaddress
 import json
 import re
 import shutil
+import socket
 import subprocess
 import sys
 from collections import Counter
@@ -20,6 +22,7 @@ REQUEST_RE = re.compile(r'"([A-Z]+)\s+([^\s"]+)\s+HTTP/[0-9.]+"')
 STATUS_RE = re.compile(r'"\s+(\d{3})\s+')
 IP_RE = re.compile(r'^(\S+)\s')
 BACKEND_LOG_DAY_RE = re.compile(r"\.access\.log(?:\.(\d+)(?:\.gz)?)?$")
+LOG_TS_RE = re.compile(r"\[([0-9]{1,2}/[A-Za-z]{3}/[0-9]{4}:[0-9]{2}:[0-9]{2}:[0-9]{2}\s+[+\-][0-9]{4})\]")
 
 
 def now_utc_iso() -> str:
@@ -68,6 +71,117 @@ def parse_log_line(line: str):
         user_agent = (quoted[-1] or "UNKNOWN").strip() or "UNKNOWN"
 
     return ip, endpoint, status, user_agent
+
+
+def parse_hour_bucket_utc(line: str) -> str:
+    m = LOG_TS_RE.search(line)
+    if not m:
+        return ""
+    try:
+        ts = datetime.strptime(m.group(1), "%d/%b/%Y:%H:%M:%S %z")
+        return ts.astimezone(timezone.utc).strftime("%Y-%m-%d %H:00 UTC")
+    except Exception:
+        return ""
+
+
+def run_command(command, cwd: Path | None = None, timeout: int = 20) -> dict:
+    try:
+        proc = subprocess.run(
+            command,
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        first_line = ""
+        if stdout:
+            first_line = stdout.splitlines()[0].strip()
+        elif stderr:
+            first_line = stderr.splitlines()[0].strip()
+        return {
+            "command": " ".join(command),
+            "exit_code": proc.returncode,
+            "stdout": stdout,
+            "stderr": stderr,
+            "summary_line": first_line,
+        }
+    except Exception as exc:
+        return {
+            "command": " ".join(command),
+            "exit_code": -1,
+            "stdout": "",
+            "stderr": str(exc),
+            "summary_line": str(exc),
+        }
+
+
+def collect_server_runtime_info(server_label: str = "", server_ip: str = "") -> dict:
+    php = run_command(["php", "-v"])
+    mysql = run_command(["mysql", "-V"])
+    return {
+        "hostname": socket.gethostname(),
+        "server_label": server_label.strip() or socket.gethostname(),
+        "server_ip": server_ip.strip(),
+        "php_version": {
+            "detected": php.get("summary_line", "") or "UNKNOWN",
+            "exit_code": php.get("exit_code", -1),
+            "command": php.get("command", "php -v"),
+        },
+        "mariadb_version": {
+            "detected": mysql.get("summary_line", "") or "UNKNOWN",
+            "exit_code": mysql.get("exit_code", -1),
+            "command": mysql.get("command", "mysql -V"),
+        },
+    }
+
+
+def collect_app_redis_info(app_dir: Path) -> dict:
+    public_html = app_dir / "public_html"
+    if not public_html.exists():
+        return {
+            "command": "sudo --user=<owner> /usr/local/bin/wp redis info",
+            "exit_code": -1,
+            "owner": "",
+            "ocp_in_use": False,
+            "redis_connected": False,
+            "summary_line": "public_html missing",
+            "output_excerpt": "",
+        }
+
+    owner_cmd = run_command(["stat", "-c", "%U", "."], cwd=public_html, timeout=5)
+    owner = (owner_cmd.get("summary_line", "") or "").strip()
+    if not owner or owner_cmd.get("exit_code", 1) != 0:
+        return {
+            "command": "sudo --user=<owner> /usr/local/bin/wp redis info",
+            "exit_code": -1,
+            "owner": owner,
+            "ocp_in_use": False,
+            "redis_connected": False,
+            "summary_line": "could not detect app owner",
+            "output_excerpt": owner_cmd.get("stderr", "")[:400],
+        }
+
+    cmd = ["sudo", f"--user={owner}", "/usr/local/bin/wp", "redis", "info"]
+    redis_cmd = run_command(cmd, cwd=public_html, timeout=30)
+    output = f"{redis_cmd.get('stdout', '')}\n{redis_cmd.get('stderr', '')}".strip()
+    output_l = output.lower()
+
+    # OCP inference: object cache pro tends to include this marker in wp redis info output.
+    ocp_in_use = "object cache pro" in output_l or "object-cache-pro" in output_l
+    redis_connected = redis_cmd.get("exit_code", -1) == 0 and "connected" in output_l
+
+    return {
+        "command": "sudo --user=\"$(stat -c '%U' .)\" /usr/local/bin/wp redis info",
+        "exit_code": redis_cmd.get("exit_code", -1),
+        "owner": owner,
+        "ocp_in_use": ocp_in_use,
+        "redis_connected": redis_connected,
+        "summary_line": redis_cmd.get("summary_line", ""),
+        "output_excerpt": output[:800],
+    }
 
 
 class GeoResolver:
@@ -164,8 +278,10 @@ class GeoResolver:
 
         # Try Team Cymru first; it's concise and consistent for ASN lookup.
         try:
+            payload = f"begin\nverbose\n{ip}\nend\n"
             proc = subprocess.run(
-                [self.whois_cmd, "-h", "whois.cymru.com", f" -v {ip}"],
+                [self.whois_cmd, "-h", "whois.cymru.com"],
+                input=payload,
                 capture_output=True,
                 text=True,
                 timeout=8,
@@ -173,11 +289,16 @@ class GeoResolver:
             )
             out = f"{proc.stdout}\n{proc.stderr}"
             for line in out.splitlines():
-                if "|" not in line or "AS" in line.upper():
+                if "|" not in line:
                     continue
-                m = re.match(r"\s*(\d+)\s*\|", line)
-                if m:
-                    return f"AS{m.group(1)}"
+                parts = [p.strip() for p in line.split("|")]
+                if len(parts) < 2:
+                    continue
+                asn_num = parts[0]
+                ip_val = parts[1]
+                if ip_val != ip or not asn_num.isdigit():
+                    continue
+                return f"AS{asn_num}"
         except Exception:
             pass
 
@@ -501,6 +622,7 @@ def summarize_app(app: str, app_dir: Path, log_files, geo: GeoResolver, progress
     endpoints = Counter()
     statuses = Counter()
     ua_non_browser = Counter()
+    hourly = Counter()
     daily_stats = []
 
     progress_log(progress, f"[{app}] parsing {len(log_files)} log files")
@@ -516,6 +638,10 @@ def summarize_app(app: str, app_dir: Path, log_files, geo: GeoResolver, progress
             endpoints[endpoint] += 1
             statuses[status] += 1
             ip_hits[ip] += 1
+
+            hour_bucket = parse_hour_bucket_utc(line)
+            if hour_bucket:
+                hourly[(hour_bucket, ip)] += 1
 
             ua_l = ua.lower()
             if (
@@ -551,6 +677,25 @@ def summarize_app(app: str, app_dir: Path, log_files, geo: GeoResolver, progress
     error_rate = (error_count / total * 100.0) if total else 0.0
     progress_log(progress, f"[{app}] summary complete (error_rate={round(error_rate, 2)}%)")
 
+    hourly_by_bucket = {}
+    for (bucket, ip), cnt in hourly.items():
+        rec = hourly_by_bucket.setdefault(bucket, {"requests": 0, "unique_ips": set()})
+        rec["requests"] += cnt
+        rec["unique_ips"].add(ip)
+    hourly_stats = []
+    for bucket, rec in sorted(hourly_by_bucket.items()):
+        req = rec["requests"]
+        hourly_stats.append(
+            {
+                "hour_utc": bucket,
+                "requests": req,
+                "avg_requests_per_minute": round(req / 60.0, 4),
+                "unique_ips": len(rec["unique_ips"]),
+            }
+        )
+
+    unknown_asn_ips = [ip for ip in ip_hits if geo.lookup(ip)[1] == "UNKNOWN"]
+
     return {
         "app": app,
         "app_dir": str(app_dir),
@@ -563,6 +708,10 @@ def summarize_app(app: str, app_dir: Path, log_files, geo: GeoResolver, progress
         "error_count": error_count,
         "error_rate_percent": round(error_rate, 2),
         "daily_request_stats": sorted(daily_stats, key=lambda x: x["day_number"]),
+        "hourly_request_stats": hourly_stats,
+        "asn_resolution_unknown_ip_count": len(unknown_asn_ips),
+        "asn_resolution_unknown_ip_samples": unknown_asn_ips[:25],
+        "redis_info": collect_app_redis_info(app_dir),
     }
 
 
@@ -575,12 +724,18 @@ def count_requests(log_files):
     return total
 
 
-def render_report(top5, all_sorted, roots, geo_backend, out_json_path):
+def render_report(top5, all_sorted, roots, geo_backend, out_json_path, runtime: dict | None = None):
     out = []
     out.append("Cloudways Backend Access Traffic Summary")
     out.append(f"Generated: {now_utc_iso()}")
     out.append(f"Roots scanned: {', '.join(str(r) for r in roots)}")
     out.append(f"GeoIP backend: {geo_backend}")
+    if runtime:
+        out.append(f"Server label: {runtime.get('server_label', '')}")
+        out.append(f"Server IP: {runtime.get('server_ip', '')}")
+        out.append(f"Hostname: {runtime.get('hostname', '')}")
+        out.append(f"PHP Version: {runtime.get('php_version', {}).get('detected', 'UNKNOWN')}")
+        out.append(f"MariaDB Version: {runtime.get('mariadb_version', {}).get('detected', 'UNKNOWN')}")
     out.append("")
 
     out.append("Top 5 applications by total traffic")
@@ -625,6 +780,21 @@ def render_report(top5, all_sorted, roots, geo_backend, out_json_path):
         for code, cnt in row["status_breakdown"]:
             out.append(f"  - {code}: {cnt}")
 
+        out.append("\nHourly Breakdown (UTC):")
+        for h in row.get("hourly_request_stats", [])[:24]:
+            out.append(
+                f"  - {h['hour_utc']}: "
+                f"{h['requests']} req, avg/min {h['avg_requests_per_minute']}, unique_ips {h['unique_ips']}"
+            )
+
+        redis_info = row.get("redis_info", {}) or {}
+        out.append("\nRedis / OCP check:")
+        out.append(f"  - command: {redis_info.get('command', '')}")
+        out.append(f"  - owner: {redis_info.get('owner', 'N/A')}")
+        out.append(f"  - ocp_in_use: {redis_info.get('ocp_in_use', False)}")
+        out.append(f"  - redis_connected: {redis_info.get('redis_connected', False)}")
+        out.append(f"  - summary: {redis_info.get('summary_line', 'N/A')}")
+
         domain = row.get("domain", "")
         hc = row.get("health_check", {})
         out.append(f"\nDomain for health check: {domain or 'N/A'}")
@@ -651,11 +821,57 @@ def find_default_geoip_path(candidates):
     return None
 
 
+def build_reference_csv(top5: list[dict], output_reference_csv: str):
+    with open(output_reference_csv, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["App", "Section", "Metric", "Value"])
+        for app in top5:
+            name = app.get("app", "")
+            w.writerow([name, "traffic", "total_requests", app.get("total_requests", "")])
+            w.writerow([name, "traffic", "error_count", app.get("error_count", "")])
+            w.writerow([name, "traffic", "error_rate_percent", app.get("error_rate_percent", "")])
+            for k, v in app.get("top_countries", []) or []:
+                w.writerow([name, "top_countries", str(k), str(v)])
+            for k, v in app.get("top_asn", []) or []:
+                w.writerow([name, "top_asn", str(k), str(v)])
+            for k, v in app.get("top_endpoints", []) or []:
+                w.writerow([name, "top_endpoints", str(k), str(v)])
+            for k, v in app.get("top_non_browser_user_agents", []) or []:
+                w.writerow([name, "top_non_browser_user_agents", str(k), str(v)])
+            for k, v in app.get("status_breakdown", []) or []:
+                w.writerow([name, "status_breakdown", str(k), str(v)])
+            for d in app.get("daily_request_stats", []) or []:
+                day_number = d.get("day_number", "")
+                w.writerow([name, "daily_requests", f"day_{day_number}_file", d.get("file_name", "")])
+                w.writerow([name, "daily_requests", f"day_{day_number}_requests", d.get("requests", "")])
+                w.writerow(
+                    [name, "daily_requests", f"day_{day_number}_avg_req_min", d.get("avg_requests_per_minute", "")]
+                )
+            for h in app.get("hourly_request_stats", []) or []:
+                bucket = h.get("hour_utc", "")
+                w.writerow([name, "hourly_requests", f"{bucket} requests", h.get("requests", "")])
+                w.writerow(
+                    [name, "hourly_requests", f"{bucket} avg_req_min", h.get("avg_requests_per_minute", "")]
+                )
+                w.writerow([name, "hourly_requests", f"{bucket} unique_ips", h.get("unique_ips", "")])
+
+            redis = app.get("redis_info", {}) or {}
+            w.writerow([name, "redis_info", "owner", redis.get("owner", "")])
+            w.writerow([name, "redis_info", "ocp_in_use", redis.get("ocp_in_use", False)])
+            w.writerow([name, "redis_info", "redis_connected", redis.get("redis_connected", False)])
+            w.writerow([name, "redis_info", "summary_line", redis.get("summary_line", "")])
+
+
 def main():
     parser = argparse.ArgumentParser(description="Analyze Cloudways backend access logs")
     parser.add_argument("--applications-root", default="/home/master/applications")
     parser.add_argument("--output-json", default="/tmp/top5_backend_traffic_summary.json")
     parser.add_argument("--output-txt", default="/tmp/top5_backend_traffic_summary.txt")
+    parser.add_argument(
+        "--output-reference-csv",
+        default="/tmp/cloudways_reference_tables.csv",
+        help="Reference CSV artifact (for REST upload/aggregation)",
+    )
     parser.add_argument("--skip-health", action="store_true")
     parser.add_argument(
         "--progress",
@@ -671,6 +887,16 @@ def main():
     parser.add_argument("--asn-mmdb", default="")
     parser.add_argument("--country-dat", default="")
     parser.add_argument("--countryv6-dat", default="")
+    parser.add_argument(
+        "--server-ip",
+        default="",
+        help="Server public IP label used in JSON/report payloads",
+    )
+    parser.add_argument(
+        "--server-label",
+        default="",
+        help="Optional server label/hostname override for payload metadata",
+    )
     parser.add_argument(
         "--strict-root",
         action="store_true",
@@ -845,8 +1071,20 @@ def main():
                 }
                 progress_log(progress, f"[health] skipped for {row['app']} (missing domain/public_html)")
 
+    runtime = collect_server_runtime_info(args.server_label)
+    if args.server_ip:
+        runtime["server_ip"] = args.server_ip
+    unknown_asn = sorted(
+        {
+            ip
+            for row in top5
+            for ip in row.get("asn_resolution_unknown_ip_samples", []) or []
+        }
+    )
+
     payload = {
         "generated_at": now_utc_iso(),
+        "server_runtime": runtime,
         "roots_scanned": [str(x) for x in roots],
         "geoip_enabled": geo.enabled,
         "geoip_backend": geo.backend,
@@ -857,6 +1095,7 @@ def main():
         "geoip_country_dat": str(country_dat) if country_dat else "",
         "geoip_countryv6_dat": str(countryv6_dat) if countryv6_dat else "",
         "total_applications_found": len(ranked_apps),
+        "top_unknown_asn_ips": unknown_asn[:100],
         "top5": top5,
         "all_applications_sorted": [
             {"app": x["app"], "total_requests": x["total_requests"], "app_dir": x["app_dir"]}
@@ -865,10 +1104,14 @@ def main():
     }
 
     Path(args.output_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    report_txt = render_report(top5, ranked_apps, roots, geo.backend, args.output_json)
+    build_reference_csv(top5, args.output_reference_csv)
+    report_txt = render_report(top5, ranked_apps, roots, geo.backend, args.output_json, runtime=runtime)
     Path(args.output_txt).write_text(report_txt, encoding="utf-8")
 
-    progress_log(progress, f"Wrote outputs: {args.output_json} and {args.output_txt}")
+    progress_log(
+        progress,
+        f"Wrote outputs: {args.output_json}, {args.output_txt}, {args.output_reference_csv}",
+    )
     print(report_txt)
     return 0
 
