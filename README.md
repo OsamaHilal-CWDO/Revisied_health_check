@@ -16,9 +16,10 @@ Utilities for Cloudways traffic analysis and WordPress health reporting.
   Builds Google Doc-ready HTML and CSV outputs from traffic + health JSON/log
   artifacts.
 - `send_cloudways_artifacts.py`
-  Sends analyzer `.json` and `.csv` artifacts **plus all per-application
-  WordPress health reports (`/tmp/wp_health_report_*.json`)** to a remote REST
-  API endpoint. Only JSON and CSV bodies are transmitted.
+  **Optional** Python wrapper that does the same thing as the curl recipe
+  below in a single call: globs `/tmp/wp_health_report_*.json`, reads the
+  traffic JSON / reference CSV, and POSTs everything as one JSON body to
+  `/ingest`. You do not need it if you prefer plain curl + `/upload`.
 - `remote_cloudways_aggregator.py`
   Flask service that receives artifacts from many servers and generates a
   fleet-wide audit report (HTML + JSON + CSV) summarising traffic, errors,
@@ -50,6 +51,64 @@ python3 analyze_cloudways_backend_traffic.py \
 
 ### 2) Send traffic JSON, reference CSV **and** WP health reports to remote server
 
+You have two equivalent options.
+
+#### Option A: plain curl + `/upload` (recommended, matches the old workflow)
+
+`/upload` is multipart and accepts one file at a time. It auto-classifies the
+file by name / content (traffic JSON, reference CSV, observation notes CSV,
+consolidated HTML, or `wp_health_report_*.json`) and updates the per-server
+state. Multiple `wp_health_report_*.json` uploads are appended.
+
+```bash
+API="https://report-collector.example.com"
+TOKEN="replace-with-secret-token"
+RUN_ID="run-$(date +%s)"
+SERVER_IP="78.141.217.106"
+HOSTNAME="$(hostname)"
+HEALTH_SOURCE="json"   # or "log"
+
+upload_one() {
+  local f="$1"
+  [[ -s "$f" ]] || { echo "MISSING_OR_EMPTY: $f"; return 1; }
+  curl -sS --retry 3 --retry-delay 2 --retry-all-errors \
+    -w '\nHTTP_CODE:%{http_code}\n' \
+    -X POST "$API/upload" \
+    -H "Authorization: Bearer $TOKEN" \
+    -F "run_id=$RUN_ID" \
+    -F "server_ip=$SERVER_IP" \
+    -F "hostname=$HOSTNAME" \
+    -F "health_source=$HEALTH_SOURCE" \
+    -F "file=@$f"
+}
+
+# Analyzer artifacts
+upload_one /tmp/top5_backend_traffic_summary.json
+upload_one /tmp/cloudways_reference_tables.csv
+
+# Optional: pre-built consolidated HTML / observation notes CSV
+[[ -s /tmp/cloudways_consolidated_report.html ]] && upload_one /tmp/cloudways_consolidated_report.html
+[[ -s /tmp/cloudways_observation_notes_template.csv ]] && upload_one /tmp/cloudways_observation_notes_template.csv
+
+# All WP health reports (one per application)
+for f in /tmp/wp_health_report_*.json; do upload_one "$f"; done
+
+# Trigger fleet aggregation
+curl -sS -X POST "$API/compile" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"run_id\":\"$RUN_ID\"}"
+```
+
+`/compile` is just an alias for `POST /aggregate`, kept for compatibility with
+the previous workflow.
+
+#### Option B: the Python wrapper (single call)
+
+If you'd rather have one Python invocation per server (no shell loop, no
+per-file curl), `send_cloudways_artifacts.py` is a thin wrapper that bundles
+everything into one POST to `/ingest`:
+
 ```bash
 python3 send_cloudways_artifacts.py \
   --api-url "https://report-collector.example.com/ingest" \
@@ -65,14 +124,8 @@ python3 send_cloudways_artifacts.py \
 add explicit files with `--health-report /path/to/file.json` or skip them
 entirely with `--skip-health-reports`.
 
-The sender reports how many health reports were collected before posting:
-
-```
-Collected 5 wp_health_report_*.json files
-  - wp_health_report_20260502_102753.json (https://www.ictteamwork.nl)
-  - wp_health_report_20260502_102929.json (...)
-  ...
-```
+Both options end up in the same per-server state and produce the same
+aggregate report.
 
 ### 3) Start remote aggregator server (Flask)
 
@@ -86,11 +139,18 @@ python3 remote_cloudways_aggregator.py
 
 Endpoints:
 
-- `GET  /health` - liveness probe
-- `POST /ingest` - accepts traffic JSON, reference CSV, and the list of WP
-  health reports per server. Persists each upload to
-  `<data_dir>/uploads/<server_ip>/<timestamp>/`.
-- `POST /aggregate` - rebuilds the fleet aggregate report and writes:
+- `GET  /health` - liveness probe.
+- `POST /upload` - **multipart, one file per call.** Form fields:
+  `file` (the artifact), `server_ip`, optional `run_id`, `hostname`,
+  `health_source`. Auto-classifies the file by name / content. Use this
+  from any plain `curl` script (see the recipe above). Multiple
+  `wp_health_report_*.json` uploads are appended.
+- `POST /ingest` - accepts a single JSON body with `traffic_json`,
+  `reference_csv` and `health_reports[]`. Used by
+  `send_cloudways_artifacts.py`. Equivalent to one or more `/upload`
+  calls.
+- `POST /aggregate` (alias `POST /compile`) - rebuilds the fleet aggregate
+  report and writes:
   - `<data_dir>/reports/fleet_aggregate_<stamp>.{json,csv,html}`
   - `<data_dir>/reports/fleet_aggregate_latest.{json,csv,html}`
 - `GET  /aggregate/latest` - returns the latest aggregate JSON.

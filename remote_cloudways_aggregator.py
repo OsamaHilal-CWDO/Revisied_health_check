@@ -1436,6 +1436,183 @@ def ingest():
     })
 
 
+def _classify_uploaded_file(filename: str, content_text: str) -> str:
+    """Return one of: traffic_json | reference_csv | health_report |
+    observation_notes_csv | consolidated_html | raw."""
+    name = (filename or "").lower()
+    if name.endswith(".json"):
+        if "wp_health_report" in name:
+            return "health_report"
+        # Detect traffic JSON either by filename or by content shape.
+        if "top5_backend_traffic" in name or "traffic" in name:
+            return "traffic_json"
+        try:
+            obj = json.loads(content_text)
+            if isinstance(obj, dict) and ("server_runtime" in obj or "top5" in obj):
+                return "traffic_json"
+            if isinstance(obj, dict) and "site_url" in obj and "backend" in obj:
+                return "health_report"
+        except Exception:
+            pass
+        return "raw"
+    if name.endswith(".csv"):
+        if "observation" in name or "notes" in name:
+            return "observation_notes_csv"
+        return "reference_csv"
+    if name.endswith(".html") or name.endswith(".htm"):
+        return "consolidated_html"
+    return "raw"
+
+
+def _parse_health_report_text(filename: str, text: str) -> Optional[dict]:
+    try:
+        report = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(report, dict):
+        return None
+    site_label = (
+        report.get("site_url")
+        or report.get("site")
+        or report.get("url")
+        or ""
+    )
+    timestamp_in_name = ""
+    m = re.search(r"wp_health_report_(\d{8}_\d{6})", filename or "")
+    if m:
+        timestamp_in_name = m.group(1)
+    return {
+        "filename": filename or f"wp_health_report_{timestamp_in_name or 'unknown'}.json",
+        "site_label": str(site_label),
+        "timestamp_in_name": timestamp_in_name,
+        "report": report,
+    }
+
+
+@app.route("/upload", methods=["POST"])
+def upload():
+    """Multipart upload of a single artifact file.
+
+    This endpoint mirrors the old workflow ergonomics so each Cloudways
+    server can simply curl every artifact one by one without needing the
+    `send_cloudways_artifacts.py` helper.
+
+    Form fields:
+        file        - REQUIRED, the artifact (JSON / CSV / HTML)
+        server_ip   - REQUIRED, server identifier used to bucket data
+        run_id      - optional, free-form identifier kept with the upload
+        hostname    - optional, recorded in state metadata
+        health_source - optional, recorded in state metadata
+
+    The endpoint figures out what kind of file it is by filename / content
+    and updates the per-server state accordingly. Multiple calls for the
+    same server are additive: traffic.json and reference.csv are replaced,
+    every wp_health_report_*.json is appended (deduplicated by filename).
+    """
+    auth = require_token()
+    if auth is not None:
+        return auth
+
+    server_ip = (request.form.get("server_ip") or "").strip()
+    if not server_ip:
+        return jsonify({"ok": False, "error": "server_ip form field is required"}), 400
+
+    upload_file = request.files.get("file")
+    if upload_file is None or not upload_file.filename:
+        return jsonify({"ok": False, "error": "file is required (multipart 'file' field)"}), 400
+
+    run_id = (request.form.get("run_id") or "").strip()
+    hostname = (request.form.get("hostname") or "").strip()
+    health_source = (request.form.get("health_source") or "").strip()
+
+    raw_bytes = upload_file.read()
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw_bytes.decode("utf-8", errors="replace")
+
+    base = app_base_dir()
+    safe_ip = re.sub(r"[^A-Za-z0-9._-]+", "_", server_ip)
+    safe_filename = re.sub(r"[^A-Za-z0-9._-]+", "_", upload_file.filename)
+    upload_dir = base / "uploads" / safe_ip / "current"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    (upload_dir / safe_filename).write_bytes(raw_bytes)
+
+    classification = _classify_uploaded_file(safe_filename, text)
+
+    state = load_state()
+    state.setdefault("servers", {})
+    server_entry = state["servers"].setdefault(server_ip, {
+        "received_at": "",
+        "latest_upload_dir": str(upload_dir),
+        "traffic_json": {},
+        "health_reports": [],
+        "artifacts": {},
+        "metadata": {},
+    })
+    server_entry.setdefault("artifacts", {})
+    server_entry.setdefault("metadata", {})
+    server_entry["received_at"] = now_utc_iso()
+    server_entry["latest_upload_dir"] = str(upload_dir)
+    if run_id:
+        server_entry["metadata"]["run_id"] = run_id
+    if hostname:
+        server_entry["metadata"]["hostname"] = hostname
+    if health_source:
+        server_entry["metadata"]["health_source"] = health_source
+
+    summary = {"classification": classification, "stored_as": str(upload_dir / safe_filename)}
+
+    if classification == "traffic_json":
+        try:
+            server_entry["traffic_json"] = json.loads(text)
+        except Exception as exc:
+            return jsonify({"ok": False, "error": f"invalid traffic JSON: {exc}"}), 400
+
+    elif classification == "health_report":
+        entry = _parse_health_report_text(safe_filename, text)
+        if entry is None:
+            return jsonify({"ok": False, "error": "invalid wp_health_report JSON"}), 400
+        existing = server_entry.get("health_reports") or []
+        existing = [e for e in existing if e.get("filename") != entry["filename"]]
+        existing.append(entry)
+        server_entry["health_reports"] = existing
+        summary["site_label"] = entry["site_label"]
+
+    elif classification == "reference_csv":
+        server_entry["reference_csv"] = text
+        server_entry["reference_csv_path"] = str(upload_dir / safe_filename)
+
+    elif classification == "observation_notes_csv":
+        server_entry["artifacts"]["observation_notes_csv"] = str(upload_dir / safe_filename)
+
+    elif classification == "consolidated_html":
+        server_entry["artifacts"]["consolidated_html"] = str(upload_dir / safe_filename)
+
+    else:
+        server_entry["artifacts"][safe_filename] = str(upload_dir / safe_filename)
+
+    save_state(state)
+
+    return jsonify({
+        "ok": True,
+        "server_ip": server_ip,
+        "run_id": run_id,
+        "hostname": hostname,
+        "health_source": health_source,
+        "classification": classification,
+        "summary": summary,
+        "health_reports_for_server": len(server_entry.get("health_reports") or []),
+        "has_traffic_json": bool(server_entry.get("traffic_json")),
+    })
+
+
+@app.route("/compile", methods=["POST"])
+def compile_alias():
+    """Backward-compatible alias for /aggregate to mirror the old API."""
+    return aggregate()
+
+
 @app.route("/aggregate", methods=["POST", "GET"])
 def aggregate():
     auth = require_token()
